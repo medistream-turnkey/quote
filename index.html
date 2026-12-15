@@ -600,6 +600,7 @@ const won = n => (Math.round(n)).toLocaleString('ko-KR')+'원';
 // 안 되는 게 있고, 도서는 카테고리 자체가 쿠폰·예치금 다 안 된다" 요청으로 실제 계산에 반영):
 //  · d.noCoupon=true(카탈로그 시트 "쿠폰적용불가" 컬럼, 상품 단위 실데이터) 품목은 구간할인 대상에서 제외
 //    — 단, 예치금 4%는 그대로 적용(가전·가구 안내문구: "쿠폰 불가, 예치금 최대 4%는 가능").
+//  · d.noDeposit=true(툴즈 예치금 큐레이션에 없는 상품, 2026-12-15) 품목은 예치금 4%를 빼지 않는다(쿠폰 가능하면 쿠폰만 적용).
 //  · 도서 카테고리는 상품 단위 플래그와 무관하게 구간할인·예치금 둘 다 항상 제외(별도 3% 적립 정책이라
 //    이 페이지의 가격 계산엔 반영하지 않음, 안내문구에 이미 명시).
 //  · 구간(300만~600만원) 판정은 "담은 전체 합계(sale)" 기준(2026-08-25 변경 — 예전엔 "쿠폰 적용
@@ -620,9 +621,11 @@ function calcFinal(items){
   const blackDisc=Math.round(herbSale*BLACK);
   const eligibleAfterCoupon=eligibleSale-couponDisc;
   const afterCouponTotal=sale-couponDisc-blackDisc;            // 장바구니 전체 기준 "쿠폰(턴키·메디블랙) 적용 후" 금액(화면 표시용)
-  const depositBase=eligibleAfterCoupon+(herbSale-blackDisc)+ineligibleSale;   // 도서 제외 전부 예치금 대상
+  // 예치금 불가 품목의 "쿠폰·메디블랙 적용 후" 금액 — 예치금 할인 계산에서만 빼고 최종 금액엔 그대로 더한다
+  const noDepNet=Math.round(nonBook.filter(d=>d.noDeposit).reduce((s,d)=>s+d.price*d.qty*(isHerb_(d)?1-BLACK:d.noCoupon?1:1-rate),0));
+  const depositBase=eligibleAfterCoupon+(herbSale-blackDisc)+ineligibleSale-noDepNet;   // 도서·예치금 불가 제외
   const depositDisc=Math.round(depositBase*DEPOSIT);
-  const finalDeposit=depositBase-depositDisc+bookSale;         // 도서는 정가 그대로
+  const finalDeposit=depositBase-depositDisc+noDepNet+bookSale;         // 도서는 정가 그대로
   const totalDisc=sale-finalDeposit;
   return { sale, eligibleSale, herbSale, rate, afterCouponTotal, depositDisc, finalDeposit, totalDisc };
 }
@@ -672,7 +675,7 @@ function fetchGviz(sheetName){
 // 강제 변환하려다 실패해서 null로 날려버리는 버그가 있어(2026-08-19 실측: 판매가 헤더셀만 null로 옴)
 // 못 쓴다. 헤더 "행"을 찾는 것(배너행 밀림 대비)만 동적으로 하고, 컬럼 위치는 고정 인덱스로 읽는다.
 let HAS_TIER_DATA_=false;   // 미러에 구분·구매율 값이 있는지(없으면 접기·대체 행 노출 없이 예전 동작)
-const CAT_COLS_=['카테고리','하위분류','물품명','상품명','옵션ID','판매가','계수기준','계수','마켓URL','모드','상태','상품ID','옵션목록','썸네일','이슈사유','재고수량','쿠폰적용불가','구카테고리','대체대상','대체순위','공급보고','구분','구매율'];   // 구분·구매율(2026-11-12): 미러 V·W열 — 원본 시트에선 '노출' 뒤에 있고 미러 스크립트가 이름으로 찾아 붙인다
+const CAT_COLS_=['카테고리','하위분류','물품명','상품명','옵션ID','판매가','계수기준','계수','마켓URL','모드','상태','상품ID','옵션목록','썸네일','이슈사유','재고수량','쿠폰적용불가','구카테고리','대체대상','대체순위','공급보고','구분','구매율','예치금적용불가'];   // 구분·구매율(2026-11-12): 미러 V·W열 — 원본 시트에선 '노출' 뒤에 있고 미러 스크립트가 이름으로 찾아 붙인다
 function loadCatalogFromSheet(){
   return fetchGviz('카탈로그').then(table=>{
     if(!table || !Array.isArray(table.rows)) return null;
@@ -701,6 +704,7 @@ function loadCatalogFromSheet(){
         mode:String(row[IDX['모드']]||'담기'), variants:variants, img:String(row[IDX['썸네일']]||''),
         stock:(Number.isFinite(stock)?stock:null),
         noCoupon:row[IDX['쿠폰적용불가']]==='O',
+        noDeposit:row[IDX['예치금적용불가']]==='O',   // 툴즈 "메디 예치금 구매 가능 상품 리스트"에 없는 상품(2026-12-15)
         pid:String(row[IDX['상품ID']]||'').trim(), soldOut:row[IDX['상태']]==='품절',
         altFor:String(row[IDX['대체대상']]||'').trim(), altRank:Number(row[IDX['대체순위']])||0,
         supplyReport:String(row[IDX['공급보고']]||''),   // 'DAY'/'MONTH'=공급내역보고 대상 → 담기면 제출 직전 요양기관번호 질문
@@ -785,7 +789,7 @@ function mapSheetRow(r){
     P:r.P||'', Q:Number(r.Q)||0, url:r.url||'', optId:String(r.optId||''), basis:'',
     variants:Array.isArray(r.variants)?r.variants:[],   // 옵션 변경 목록(있는 품목만, 담기 카테고리 한정)
     img:r.img||'', stock:(r.stock!=null)?r.stock:null,
-    noCoupon:!!r.noCoupon,
+    noCoupon:!!r.noCoupon, noDeposit:!!r.noDeposit,
     supplyReport:r.supplyReport||'',
     tier:(r.tier==='필수'||r.tier==='추천')?r.tier:'', rate:Number(r.rate)||0, sortRate:Number(r.sortRate)||Number(r.rate)||0, alt:!!r.alt, gk:r.gk||'',
   };
@@ -1033,6 +1037,14 @@ async function buildQuote(){
   if(draft){
     // 복원 직후 한 번 저장해 로컬·서버 사본을 현재 상태(최신 카탈로그 반영)로 맞춘다
     saveDraftLocal(); scheduleServerSave();
+    // 검색으로 담아 저장해 둔 상품은 쿠폰·예치금 여부가 저장 당시 값이라, 최신 검색 데이터로 다시 맞춘다(2026-12-15)
+    if(DATA.some(d=>d.basis==='검색으로 추가')) loadProductIndex().then(ix=>{
+      if(!ix) return;
+      const by=new Map(ix.map(x=>[x.prodId,x])); let chg=false;
+      DATA.forEach(d=>{ if(d.basis!=='검색으로 추가') return; const x=by.get((String(d.url||'').match(/[0-9a-f]{24}/)||[])[0]); if(!x) return;
+        if(!!d.noCoupon!==!!x.noCoupon || !!d.noDeposit!==!!x.noDeposit){ d.noCoupon=!!x.noCoupon; d.noDeposit=!!x.noDeposit; chg=true; } });
+      if(chg) recalc();
+    });
     if(restoredMissing && restoredMissing.length){
       alert(`지난 견적을 불러왔습니다.\n다만 아래 품목은 지금 담을 수 없어 빠졌습니다:\n- ${restoredMissing.slice(0,8).join('\n- ')}${restoredMissing.length>8?`\n… 외 ${restoredMissing.length-8}개`:''}`);
     }
@@ -1123,6 +1135,7 @@ function loadProductIndex(){
       try{ const j=row[IDX['옵션목록']]; variants=j?JSON.parse(j):[]; }catch(e2){ variants=[]; }
       if(!variants.length) continue;
       items.push({ prodId:String(pid), name:String(nm), url:String(row[IDX['마켓URL']]||''), variants, img:String(row[IDX['썸네일']]||''), noCoupon:row[IDX['쿠폰적용불가']]==='O',
+        noDeposit:IDX['예치금적용불가']!==undefined && row[IDX['예치금적용불가']]==='O',
         supplyReport:(IDX['공급보고']!==undefined&&row[IDX['공급보고']])?String(row[IDX['공급보고']]):'',
         // 검색 우선순위용(2026-09-11): 인덱스가 추정한 셀프견적 카테고리/하위분류 + 12개월 주문건수(판매지수). 열이 없으면 빈값/0.
         cat:(IDX['카테고리']!==undefined&&row[IDX['카테고리']])?String(row[IDX['카테고리']]):'',
@@ -1236,7 +1249,7 @@ function marketSearch(q, ctx){
     }
     scored.sort((a,b)=>b.s-a.s || (b.x.pop||0)-(a.x.pop||0));
     return scored.slice(0,40)
-      .map(({x})=>({ prodId:x.prodId, name:x.name, img:x.img||'', url:x.url, variants:x.variants, noCoupon:!!x.noCoupon, supplyReport:x.supplyReport||'' }));
+      .map(({x})=>({ prodId:x.prodId, name:x.name, img:x.img||'', url:x.url, variants:x.variants, noCoupon:!!x.noCoupon, noDeposit:!!x.noDeposit, supplyReport:x.supplyReport||'' }));
   });
 }
 // ── 하위카테고리 그룹 안에서 바로 검색해서 그 분류에 추가 (2026-08-19, "한약재(46) 옆에 검색" 요청) ──
@@ -1329,7 +1342,7 @@ function addSearchResultToSub(it, catKey, sub, g){
     cat:catKey, sub:sub, mode:(catMeta&&catMeta.mode)||'담기', qtyMode:'none',
     nm:it.name, prod:it.name, price:first.price, list:first.price,
     qty:(first.avail===0)?0:1, on:true, id:NEXT_ID++, url:it.url||'', optId:first.optId, basis:'검색으로 추가',
-    variants:it.variants, img:it.img||'', noCoupon:!!it.noCoupon,
+    variants:it.variants, img:it.img||'', noCoupon:!!it.noCoupon, noDeposit:!!it.noDeposit,
     stock:(first.avail!==undefined)?first.avail:null,
     supplyReport:it.supplyReport||'',
   };
@@ -1479,7 +1492,7 @@ function renderItemRow(d){
     ${d.img?`<img class="thumb" src="${d.img}" alt="" loading="lazy" onerror="this.remove()">`:''}
     <div class="info">
       <div class="pr">${d.url?`<a href="${d.url}" target="_blank" rel="noopener">${d.prod}</a>`:d.prod}</div>
-      <div class="unitpr">판매가 <span class="uprice">${won(d.price)}</span>${d.noCoupon?' <span class="nocoupon" style="color:var(--gold)">(※쿠폰 적용 불가)</span>':''}</div>
+      <div class="unitpr">판매가 <span class="uprice">${won(d.price)}</span>${(d.noCoupon||d.noDeposit)?` <span class="nocoupon" style="color:var(--gold)">(※${d.noCoupon&&d.noDeposit?'쿠폰·예치금 적용 불가':d.noCoupon?'쿠폰 적용 불가':'예치금 사용 불가'})</span>`:''}</div>
       ${buyBadgeHtml(d)}
       ${hasVariants?`<div class="optrow">
         <select class="optswitch" aria-label="옵션 선택"></select>
@@ -1665,7 +1678,7 @@ function renderCartCategory(host, c){
 // ── 재계산 (담기 항목만) ──
 function recalc(){
   const on=DATA.filter(d=>d.on);
-  const { sale, eligibleSale, herbSale, rate, afterCouponTotal, finalDeposit, totalDisc } = calcFinal(on);
+  const { sale, eligibleSale, herbSale, rate, afterCouponTotal, depositDisc, finalDeposit, totalDisc } = calcFinal(on);
 
   // 히어로: 총 합계 → 턴키 추가할인(%)
   document.getElementById('v-total').textContent=won(sale);
@@ -1711,7 +1724,7 @@ function recalc(){
   // 쿠폰 대상 상품이 하나도 없으면(eligibleSale=0) 실제로 쿠폰이 한 푼도 안 붙은 거라 "턴키 X% 쿠폰"
   // 문구 자체를 빼고 예치금 할인만 표기 — 안 그러면 쿠폰불가 상품만 담아도 구간 %가 붙어있는 것처럼
   // 보여서 오해 소지가 있다(사용자 지적, 2026-08-25).
-  const discParts = (eligibleSale>0 ? [`턴키 ${Math.round(rate*100)}% 쿠폰`] : []).concat(herbSale>0 ? ['원내탕전 메디블랙 4%'] : []).concat('예치금 최대 할인').join(' + ');
+  const discParts = (eligibleSale>0 ? [`턴키 ${Math.round(rate*100)}% 쿠폰`] : []).concat(herbSale>0 ? ['원내탕전 메디블랙 4%'] : []).concat(depositDisc>0 ? ['예치금 최대 할인'] : []).join(' + ');
   document.getElementById('foot-break').innerHTML = totalDisc>0
     ? `총 <b>${won(sale)}</b> → <span class="disc">${won(totalDisc)} 할인</span>(${discParts})`
     : `선택 ${on.length}품목 · 총 <b>${won(sale)}</b>`;
@@ -1773,7 +1786,7 @@ function buildQuoteCsv(){
   ];
   on.forEach(d=>{
     const lineFull=d.price*d.qty;
-    const benefitMult=d.cat==='도서' ? 1 : (isHerb_(d) ? (1-BLACK)*(1-DEPOSIT) : (d.noCoupon ? (1-DEPOSIT) : (1-rate)*(1-DEPOSIT)));
+    const benefitMult=d.cat==='도서' ? 1 : (isHerb_(d) ? (1-BLACK) : (d.noCoupon ? 1 : (1-rate)))*(d.noDeposit ? 1 : (1-DEPOSIT));
     rows.push([d.prod, optLabelOf(d), d.qty, lineFull, Math.round(lineFull*benefitMult)]);
   });
   rows.push([], ['합계','','','',finalDeposit]);
@@ -1909,7 +1922,7 @@ function serializeDraft(){
     if(d.extraOption){ rec.extra=1; rec.optLabel=d.optLabel||''; }
     else if(isSearch){
       rec.search={ cat:d.cat, sub:d.sub, mode:d.mode, qtyMode:d.qtyMode, nm:d.nm, prod:d.prod, url:d.url||'',
-                   variants:d.variants||[], img:d.img||'', noCoupon:!!d.noCoupon, supplyReport:d.supplyReport||'' };
+                   variants:d.variants||[], img:d.img||'', noCoupon:!!d.noCoupon, noDeposit:!!d.noDeposit, supplyReport:d.supplyReport||'' };
     }
     items.push(rec);
   });
@@ -2091,7 +2104,7 @@ function applyDraftItems(draft, picked, quiet){
     const cm=META.cats.find(c=>c.key===s.cat);
     const nd={ cat:s.cat, sub:s.sub, mode:s.mode||(cm&&cm.mode)||'담기', qtyMode:s.qtyMode||'none',
       nm:s.nm, prod:s.prod, price:v.price, list:v.price, url:s.url||'', optId:v.optId, basis:'검색으로 추가',
-      variants:vs, img:s.img||'', noCoupon:!!s.noCoupon, supplyReport:s.supplyReport||'',
+      variants:vs, img:s.img||'', noCoupon:!!s.noCoupon, noDeposit:!!s.noDeposit, supplyReport:s.supplyReport||'',
       stock:(v.avail!==undefined)?v.avail:null, on:!!it.on, optChosen:!!it.oc && v.optId===it.optId, id:NEXT_ID++ };
     nd.qty=Math.min(capOf(nd), Math.max(1, parseInt(it.qty)||1));
     if(capOf(nd)===0){ nd.qty=0; if(it.on) missing.push(`${s.prod} (품절)`); }
