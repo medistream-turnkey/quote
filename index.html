@@ -589,7 +589,8 @@ let CATALOG = [{"cat":"원내탕전","sub":"한약재","mode":"담기","qtyMode"
 const TIERS = [[6000000,.06],[5000000,.05],[4000000,.04],[3000000,.03],[0,0]];
 // 구간별 색상 — 올라갈수록 진해지고 6%(맥스)는 금색
 const TIER_COLOR = {3:'#3b82f6',4:'#6366f1',5:'#8b5cf6',6:'#f59e0b'};
-const DEPOSIT = 0.04;
+// 예치금 혜택은 4% 카드 1장 기준(2026-12-16): 500만원까지 4%, 넘는 금액은 3%. 견적서(quote-pdf.js·order-margin-xlsx.js)와 같은 기준.
+const DEPOSIT = 0.04, DEPOSIT_CARD = 5000000, DEPOSIT_REST = 0.03;
 // 원내탕전(2026-12-08): 턴키 소모품 금액별 혜택(개원 쿠폰 구간할인) 적용 불가 — 대신 메디블랙 4% + 예치금 4% 누적.
 // 구간 판정 합계(sale)에는 그대로 포함한다(쿠폰 불가 상품과 같은 취급).
 const HERB_CAT = '원내탕전', BLACK = 0.04;
@@ -617,17 +618,21 @@ function calcFinal(items){
   const herbSale=nonBook.filter(d=>isHerb_(d)).reduce((s,d)=>s+d.price*d.qty,0);
   const ineligibleSale=nonBook.filter(d=>d.noCoupon && !isHerb_(d)).reduce((s,d)=>s+d.price*d.qty,0);
   const rate=rateOf(sale);
-  const couponDisc=Math.round(eligibleSale*rate);
+  // 쿠폰은 견적서와 원 단위까지 맞도록 품목별로 반올림해 더한다(2026-12-16)
+  const couponOf=d=>(d.noCoupon||isHerb_(d)) ? 0 : Math.round(d.price*d.qty*rate);
+  const couponDisc=nonBook.reduce((s,d)=>s+couponOf(d),0);
   const blackDisc=Math.round(herbSale*BLACK);
   const eligibleAfterCoupon=eligibleSale-couponDisc;
   const afterCouponTotal=sale-couponDisc-blackDisc;            // 장바구니 전체 기준 "쿠폰(턴키·메디블랙) 적용 후" 금액(화면 표시용)
   // 예치금 불가 품목의 "쿠폰·메디블랙 적용 후" 금액 — 예치금 할인 계산에서만 빼고 최종 금액엔 그대로 더한다
-  const noDepNet=Math.round(nonBook.filter(d=>d.noDeposit).reduce((s,d)=>s+d.price*d.qty*(isHerb_(d)?1-BLACK:d.noCoupon?1:1-rate),0));
+  const noDepNet=Math.round(nonBook.filter(d=>d.noDeposit).reduce((s,d)=>s+(isHerb_(d)?d.price*d.qty*(1-BLACK):d.price*d.qty-couponOf(d)),0));
   const depositBase=eligibleAfterCoupon+(herbSale-blackDisc)+ineligibleSale-noDepNet;   // 도서·예치금 불가 제외
-  const depositDisc=Math.round(depositBase*DEPOSIT);
+  const cardPart=Math.min(depositBase,DEPOSIT_CARD);
+  const depositDisc=Math.round(cardPart*DEPOSIT+(depositBase-cardPart)*DEPOSIT_REST);
+  const depositRate=depositBase>0 ? depositDisc/depositBase : 0;   // 엑셀 줄별 혜택가용 평균 할인율
   const finalDeposit=depositBase-depositDisc+noDepNet+bookSale;         // 도서는 정가 그대로
   const totalDisc=sale-finalDeposit;
-  return { sale, eligibleSale, herbSale, rate, afterCouponTotal, depositDisc, finalDeposit, totalDisc };
+  return { sale, eligibleSale, herbSale, rate, afterCouponTotal, depositDisc, depositRate, finalDeposit, totalDisc };
 }
 
 // ── 수량 공식 (generate-order-v2와 동일 — 재현 검증 완료) ──
@@ -1770,7 +1775,7 @@ function csvEscape_(v){
 }
 function buildQuoteCsv(){
   const on=DATA.filter(d=>d.on && d.qty>0);   // 수량 0(품절로 담긴 것)은 견적에서 제외
-  const { rate, finalDeposit } = calcFinal(on);
+  const { rate, depositRate, finalDeposit } = calcFinal(on);
   const now=new Date();
   const pad=n=>String(n).padStart(2,'0');
   const requests=(document.getElementById('f-requests')?.value||'').trim();
@@ -1786,7 +1791,7 @@ function buildQuoteCsv(){
   ];
   on.forEach(d=>{
     const lineFull=d.price*d.qty;
-    const benefitMult=d.cat==='도서' ? 1 : (isHerb_(d) ? (1-BLACK) : (d.noCoupon ? 1 : (1-rate)))*(d.noDeposit ? 1 : (1-DEPOSIT));
+    const benefitMult=d.cat==='도서' ? 1 : (isHerb_(d) ? (1-BLACK) : (d.noCoupon ? 1 : (1-rate)))*(d.noDeposit ? 1 : (1-depositRate));
     rows.push([d.prod, optLabelOf(d), d.qty, lineFull, Math.round(lineFull*benefitMult)]);
   });
   rows.push([], ['합계','','','',finalDeposit]);
